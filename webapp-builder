@@ -1,0 +1,572 @@
+#!/usr/bin/env python3
+"""Create, list, and remove full-screen web apps for the Omalauncher drawer.
+
+    webapp-builder add NAME URL
+    webapp-builder remove ID
+    webapp-builder list
+    webapp-builder page ID
+
+add prints "<ms> ok …" or "<ms> error …". page prints a home page number or "missing".
+list prints {"apps":[...]}.
+"""
+
+import base64
+import binascii
+import json
+import os
+import re
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from html.parser import HTMLParser
+from pathlib import Path
+
+WIDGETS = Path("/root/.config/omalauncher/widgets")
+LAYOUT = Path("/root/.config/omalauncher/home/layout.toml")
+CATALOG = Path("/root/.config/omalauncher/webapps.json")
+ICONS = Path("/root/.local/share/webapps")
+LOCK = Path("/root/.config/omalauncher/webapps.lock")
+UA = (
+    "Mozilla/5.0 (Linux; Android 14; Mobile) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36"
+)
+
+FACE = """face "__NAME__" {
+  // Made by WebApp Builder. Full-screen page for this site; the drawer icon opens it.
+  meta { owl: 18 }
+  page: 0
+  padding: 0
+  edge: true
+  background: background
+  Column {
+    padding: [0, screenTop, 0, 0]
+    Row {
+      padding: [12, 8]
+      gap: 16
+      background: alpha(background, 0.94)
+      Text { text: "‹"; style: title; onTap: web("back") }
+      Text { text: "__NAME__"; maxLines: 1; weight: 1 }
+      Text { text: "↻"; style: title; onTap: web("reload") }
+      Text { text: "home"; style: small; color: accent; onTap: launcher("page:1") }
+    }
+    Browser { url: '__URL__'; js: true; zoom: 1; weight: 1 }
+    Spacer { height: screenInset }
+  }
+}
+"""
+
+SHORTCUT = r"""app "__NAME__" {
+  // Drawer icon for the full-screen page wa-__ID__.owl. Icon is the site's favicon.
+  meta { owl: 18 }
+  title: "__NAME__"
+  requires { pacman: ["python"] }
+  asset mark = base64"__B64__"
+  icon: mark
+  source page = cmd("/usr/bin/python3 /root/.local/bin/webapp-builder page __ID__") every 2s
+  when match(trim(page ?? ""), "^-?[0-9]+$") != null {
+    launcher("page:${num(page)}")
+    close()
+  }
+  Column {
+    gap: 16
+    padding: [24, 32, 24, 0]
+    align: center
+    Spacer { weight: 1 }
+    Image { src: "__ICON__"; size: 96; radius: 22 }
+    Text { text: "__NAME__"; style: title; align: center; maxLines: 2 }
+    Text { text: "__URL__"; style: small; color: muted; align: center; maxLines: 3 }
+    Text {
+      text: trim(page ?? "") == "missing" ? "The page isn't on home yet" : "Opening…"
+      style: muted
+      align: center
+    }
+    Button {
+      text: "open"
+      onTap: {
+        if match(trim(page ?? ""), "^-?[0-9]+$") != null {
+          launcher("page:${num(page)}")
+          close()
+        }
+      }
+    }
+    Spacer { weight: 1 }
+    Spacer { height: screenInset }
+  }
+}
+"""
+
+
+def say(kind, message):
+    print(f"{time.time_ns() // 1_000_000} {kind} {message}")
+
+
+def load():
+    if not CATALOG.is_file():
+        return []
+    try:
+        data = json.loads(CATALOG.read_text())
+    except (OSError, json.JSONDecodeError):
+        return []
+    apps = data.get("apps") if isinstance(data, dict) else None
+    return apps if isinstance(apps, list) else []
+
+
+def save(apps):
+    CATALOG.parent.mkdir(parents=True, exist_ok=True)
+    raw = json.dumps({"apps": apps}, ensure_ascii=False, indent=2) + "\n"
+    write_text(CATALOG, raw)
+
+
+def write_text(path, text):
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name("." + path.name + ".tmp")
+    tmp.write_text(text)
+    os.replace(tmp, path)
+
+
+def write_bytes(path, data):
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name("." + path.name + ".tmp")
+    tmp.write_bytes(data)
+    os.replace(tmp, path)
+
+
+def locked():
+    LOCK.parent.mkdir(parents=True, exist_ok=True)
+    fh = LOCK.open("a+")
+    import fcntl
+
+    fcntl.flock(fh, fcntl.LOCK_EX)
+    return fh
+
+
+def prune(apps):
+    kept = []
+    changed = False
+    for app in apps:
+        face = WIDGETS / app.get("face", "")
+        shortcut = WIDGETS / app.get("shortcut", "")
+        if face.is_file() and shortcut.is_file():
+            kept.append(app)
+        else:
+            changed = True
+            icon = Path(app.get("icon", ""))
+            if icon.is_file():
+                icon.unlink()
+            if face.is_file():
+                face.unlink()
+            if shortcut.is_file():
+                shortcut.unlink()
+    return kept, changed
+
+
+def normalize(raw):
+    url = raw.strip()
+    if not re.match(r"^[a-zA-Z][a-zA-Z0-9+.-]*://", url):
+        url = "https://" + url
+    if url.startswith("http://"):
+        url = "https://" + url[len("http://") :]
+    if any(c in url for c in " \t\r\n'\"`$<>\\{}"):
+        raise ValueError("That address has a character this can't store")
+    parts = urllib.parse.urlsplit(url)
+    if parts.scheme != "https" or not parts.hostname:
+        raise ValueError("Use an https address")
+    if parts.username or parts.password:
+        raise ValueError("Leave the username out of the address")
+    path = parts.path or "/"
+    return urllib.parse.urlunsplit(("https", parts.netloc, path, parts.query, ""))
+
+
+def clean_name(raw):
+    name = re.sub(r"\s+", " ", raw).strip()
+    name = re.sub(r'["\\${}<>]', "", name).strip()
+    if not name:
+        raise ValueError("Give it a name")
+    if len(name) > 40:
+        name = name[:40].rstrip()
+    return name
+
+
+def slugify(name, host):
+    slug = re.sub(r"[^a-z0-9]+", "-", name.lower()).strip("-")[:32]
+    if not slug:
+        slug = re.sub(r"[^a-z0-9]+", "-", (host or "").lower()).strip("-")[:32]
+    return slug or "site"
+
+
+class Icons(HTMLParser):
+    def __init__(self):
+        super().__init__()
+        self.found = []
+
+    def handle_starttag(self, tag, attrs):
+        if tag != "link":
+            return
+        attr = {k.lower(): (v or "") for k, v in attrs}
+        rel = attr.get("rel", "").lower()
+        href = attr.get("href", "").strip()
+        if not href or "icon" not in rel:
+            return
+        self.found.append((rel, attr.get("sizes", ""), href))
+
+
+def fetch(url, limit):
+    req = urllib.request.Request(url, headers={"User-Agent": UA, "Accept": "*/*"})
+    with urllib.request.urlopen(req, timeout=6) as resp:
+        data = resp.read(limit + 1)
+        if len(data) > limit:
+            raise ValueError("response is too big")
+        return resp.geturl(), resp.headers.get("Content-Type", ""), data
+
+
+def icon_score(rel, sizes):
+    score = 0
+    nums = [int(n) for n in re.findall(r"\d+", sizes or "")]
+    if nums:
+        score += max(nums)
+    if "apple-touch" in rel:
+        score += 240
+    if "svg" in rel:
+        score += 30
+    return score
+
+
+def bytes_from_href(href, page_url):
+    if href.startswith("data:"):
+        if not href.startswith("data:image/") or "," not in href:
+            return None
+        header, payload = href.split(",", 1)
+        raw = base64.b64decode(payload) if ";base64" in header else urllib.parse.unquote_to_bytes(payload)
+        if len(raw) < 32:
+            return None
+        ext = ".svg" if "svg" in header else ".png" if "png" in header else ".ico" if "icon" in header else ".img"
+        return raw, ext
+    absolute = urllib.parse.urljoin(page_url, href)
+    if absolute.startswith("http://"):
+        absolute = "https://" + absolute[len("http://") :]
+    if not absolute.startswith("https://"):
+        return None
+    final, ctype, raw = fetch(absolute, 1_500_000)
+    if len(raw) < 32:
+        return None
+    ext = ".svg" if "svg" in ctype or final.endswith(".svg") else ".png" if "png" in ctype else ".ico" if "icon" in ctype or final.endswith(".ico") else ".img"
+    return raw, ext
+
+
+def download_icon(page_url):
+    try:
+        final, _ctype, html = fetch(page_url, 700_000)
+    except (urllib.error.URLError, TimeoutError, ValueError):
+        final, html = page_url, b""
+    icons = []
+    if html:
+        parser = Icons()
+        try:
+            parser.feed(html.decode("utf-8", "replace"))
+        except Exception:
+            parser.found = []
+        icons = sorted(parser.found, key=lambda item: icon_score(item[0], item[1]), reverse=True)
+    candidates = [item[2] for item in icons[:3]]
+    root = urllib.parse.urlsplit(final)
+    candidates.append(urllib.parse.urlunsplit(("https", root.netloc, "/favicon.ico", "", "")))
+    for href in candidates:
+        try:
+            got = bytes_from_href(href, final)
+        except (urllib.error.URLError, TimeoutError, ValueError, binascii.Error):
+            got = None
+        if got:
+            return got
+    return None
+
+
+def run_magick(args):
+    subprocess.run(["magick", *args], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+def round_png(src, dest):
+    run_magick(
+        [
+            str(src),
+            "(",
+            "-size",
+            "256x256",
+            "xc:none",
+            "-fill",
+            "white",
+            "-draw",
+            "roundrectangle 0,0 255,255 56,56",
+            ")",
+            "-compose",
+            "DstIn",
+            "-composite",
+            str(dest),
+        ]
+    )
+
+
+def plate(src, dest):
+    with tempfile.TemporaryDirectory() as tmp:
+        flat = Path(tmp) / "flat.png"
+        run_magick(
+            [
+                "-size",
+                "256x256",
+                "xc:#1A1B26",
+                "(",
+                str(src),
+                "-resize",
+                "168x168",
+                ")",
+                "-gravity",
+                "center",
+                "-composite",
+                str(flat),
+            ]
+        )
+        round_png(flat, dest)
+
+
+def fill_square(src, dest):
+    with tempfile.TemporaryDirectory() as tmp:
+        flat = Path(tmp) / "flat.png"
+        run_magick(
+            [
+                str(src),
+                "-resize",
+                "256x256^",
+                "-gravity",
+                "center",
+                "-extent",
+                "256x256",
+                str(flat),
+            ]
+        )
+        round_png(flat, dest)
+
+
+def dimensions(path):
+    out = subprocess.check_output(["magick", str(path), "-format", "%w %h\n", "info:"], text=True)
+    best = (0, 0)
+    for line in out.splitlines():
+        parts = line.split()
+        if len(parts) == 2 and parts[0].isdigit() and parts[1].isdigit():
+            pair = (int(parts[0]), int(parts[1]))
+            if pair[0] * pair[1] > best[0] * best[1]:
+                best = pair
+    return best
+
+
+def letter_icon(letter, dest):
+    glyph = letter if re.match(r"[A-Za-z0-9]", letter or "") else "W"
+    with tempfile.TemporaryDirectory() as tmp:
+        flat = Path(tmp) / "flat.png"
+        run_magick(
+            [
+                "-size",
+                "256x256",
+                "xc:#1A1B26",
+                "-fill",
+                "#C0CAF5",
+                "-gravity",
+                "center",
+                "-pointsize",
+                "140",
+                "-font",
+                "DejaVu-Sans",
+                "-annotate",
+                "+0+8",
+                glyph.upper(),
+                str(flat),
+            ]
+        )
+        round_png(flat, dest)
+
+
+def build_icon(raw_ext, dest, letter):
+    ICONS.mkdir(parents=True, exist_ok=True)
+    if raw_ext is None:
+        letter_icon(letter, dest)
+        return False
+    raw, ext = raw_ext
+    with tempfile.TemporaryDirectory() as tmp:
+        src = Path(tmp) / f"icon{ext}"
+        src.write_bytes(raw)
+        try:
+            w, h = dimensions(src)
+            if w >= 96 and h >= 96 and abs(w - h) <= max(w, h) * 0.2:
+                fill_square(src, dest)
+            else:
+                plate(src, dest)
+            return True
+        except (subprocess.CalledProcessError, OSError, ValueError):
+            letter_icon(letter, dest)
+            return False
+
+
+def pages_of(text):
+    blocks = []
+    current = None
+    for line in text.splitlines():
+        if line.startswith("[cover]") or line.startswith("[unfolded]"):
+            break
+        if line.strip() == "[[page]]":
+            if current is not None:
+                blocks.append(current)
+            current = []
+        elif current is not None:
+            current.append(line)
+    if current is not None:
+        blocks.append(current)
+    return blocks
+
+
+def page_number(face_file):
+    if not LAYOUT.is_file():
+        return None
+    blocks = pages_of(LAYOUT.read_text(errors="replace"))
+    first_tiles = None
+    index = None
+    for i, block in enumerate(blocks):
+        body = "\n".join(block)
+        if first_tiles is None and re.search(r"(?m)^tiles\s*=", body):
+            first_tiles = i
+        if f'"{face_file}"' in body and re.search(r"(?m)^face\s*=", body):
+            index = i
+    if index is None:
+        return None
+    if first_tiles is None:
+        return index - (len(blocks) - 1)
+    if index < first_tiles:
+        return index - (first_tiles - 1)
+    return 1 + (index - first_tiles)
+
+
+def cmd_add(name_raw, url_raw):
+    try:
+        name = clean_name(name_raw)
+        url = normalize(url_raw)
+    except ValueError as err:
+        say("error", str(err))
+        return
+    host = urllib.parse.urlsplit(url).hostname or ""
+    apps = load()
+    apps, changed = prune(apps)
+    if changed:
+        save(apps)
+    if any(app.get("url") == url for app in apps):
+        say("error", "That address is already in the drawer")
+        return
+    base = slugify(name, host)
+    taken = {app.get("id") for app in apps}
+    slug = base
+    n = 2
+    while slug in taken or (WIDGETS / f"wa-{slug}.owl").exists() or (WIDGETS / f"wa-{slug}-open.owl").exists():
+        slug = f"{base[:28]}-{n}"
+        n += 1
+    icon_path = ICONS / f"{slug}.png"
+    try:
+        got = download_icon(url)
+    except Exception:
+        got = None
+    used_favicon = build_icon(got, icon_path, name[:1] or host[:1] or "W")
+    b64 = base64.b64encode(icon_path.read_bytes()).decode()
+    face_name = f"wa-{slug}.owl"
+    shortcut_name = f"wa-{slug}-open.owl"
+    face = FACE.replace("__NAME__", name).replace("__URL__", url)
+    shortcut = (
+        SHORTCUT.replace("__NAME__", name)
+        .replace("__ID__", slug)
+        .replace("__B64__", b64)
+        .replace("__URL__", url)
+        .replace("__ICON__", str(icon_path))
+    )
+    write_text(WIDGETS / face_name, face)
+    write_text(WIDGETS / shortcut_name, shortcut)
+    apps.append(
+        {
+            "id": slug,
+            "name": name,
+            "url": url,
+            "icon": str(icon_path),
+            "face": face_name,
+            "shortcut": shortcut_name,
+        }
+    )
+    save(apps)
+    if used_favicon:
+        say("ok", f"{name} is in the drawer")
+    else:
+        say("ok", f"{name} is in the drawer. Its favicon couldn't be read, so the icon is a letter")
+
+
+def cmd_remove(app_id):
+    apps = load()
+    kept = []
+    found = None
+    for app in apps:
+        if app.get("id") == app_id:
+            found = app
+        else:
+            kept.append(app)
+    if found is None:
+        say("error", "That one is already gone")
+        return
+    for key in ("face", "shortcut"):
+        path = WIDGETS / found.get(key, "")
+        if path.is_file():
+            path.unlink()
+    icon = Path(found.get("icon", ""))
+    if icon.is_file():
+        icon.unlink()
+    save(kept)
+    say("ok", f"Removed {found.get('name', app_id)}")
+
+
+def cmd_list():
+    apps, changed = prune(load())
+    if changed:
+        save(apps)
+    print(json.dumps({"apps": apps}, ensure_ascii=False))
+
+
+def cmd_page(app_id):
+    apps = load()
+    app = next((item for item in apps if item.get("id") == app_id), None)
+    if app is None:
+        print("missing")
+        return
+    number = page_number(app["face"])
+    print("missing" if number is None else number)
+
+
+def main():
+    if len(sys.argv) < 2:
+        print("usage: webapp-builder add NAME URL | remove ID | list | page ID", file=sys.stderr)
+        return 2
+    command = sys.argv[1]
+    with locked():
+        if command == "add" and len(sys.argv) == 4:
+            cmd_add(sys.argv[2], sys.argv[3])
+        elif command == "remove" and len(sys.argv) == 3:
+            cmd_remove(sys.argv[2])
+        elif command == "list" and len(sys.argv) == 2:
+            cmd_list()
+        elif command == "page" and len(sys.argv) == 3:
+            cmd_page(sys.argv[2])
+        else:
+            print("usage: webapp-builder add NAME URL | remove ID | list | page ID", file=sys.stderr)
+            return 2
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except BrokenPipeError:
+        sys.exit(0)

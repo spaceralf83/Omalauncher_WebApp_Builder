@@ -1,0 +1,147 @@
+app "WebApp Builder" {
+  // A name and an https address become a full-screen page, laid out for this phone,
+  // and an icon in the app drawer that uses the site's favicon.
+  meta { owl: 15 }
+  title: "WebApp Builder"
+  edge: true
+  icon: """<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256">
+    <rect width="256" height="256" rx="56" fill="#1A1B26"/>
+    <rect x="40" y="36" width="152" height="176" rx="28" fill="#C0CAF5"/>
+    <path d="M40 64a28 28 0 0 1 28-28h96a28 28 0 0 1 28 28v22H40z" fill="#7AA2F7"/>
+    <rect x="58" y="104" width="92" height="16" rx="8" fill="#1A1B26"/>
+    <rect x="58" y="132" width="116" height="14" rx="7" fill="#7AA2F7"/>
+    <rect x="58" y="158" width="100" height="14" rx="7" fill="#565F89"/>
+    <circle cx="186" cy="182" r="46" fill="#E0AF68"/>
+    <rect x="166" y="174" width="40" height="16" rx="8" fill="#1A1B26"/>
+    <rect x="178" y="162" width="16" height="40" rx="8" fill="#1A1B26"/>
+  </svg>"""
+  requires { pacman: ["python", "imagemagick", "librsvg"] }
+
+  source phone = android.system every 1m
+  source catalog = cmd("/usr/bin/python3 /root/.local/bin/webapp-builder list") every 5s json
+
+  state name = ""
+  state url = ""
+  state out = ""
+  state goto = ""
+  state seq = 0
+  state busy = false
+
+  let wide = phone.display.width
+  let high = phone.display.height
+  let dpi = phone.display.dpi
+  let apps = catalog.apps ?? []
+  let status = match(out, "^[0-9]+ (.*)")
+
+  on out {
+    if value != null { busy = false }
+    if value != null && contains(value, "is in the drawer") {
+      name = ""
+      url = ""
+    }
+  }
+  on goto {
+    let n = words(value)[0]
+    if match(n, "^-?[0-9]+$") != null {
+      launcher("page:${num(n)}")
+      close()
+    } else if n == "missing" {
+      seq = seq + 1
+      out = "${seq} error That page isn't on home yet"
+    }
+  }
+
+  Column {
+    gap: 10
+    padding: [12, 0]
+    Text {
+      text: "Give a site a name and its address. It opens full screen, at this phone's size, and its favicon becomes an icon in the app drawer."
+      style: muted
+    }
+    Text {
+      text: wide == null ? "" : "This screen is ${wide}×${high}, ${dpi} dpi."
+      style: small
+      color: muted
+      visible: wide != null
+    }
+    Input { text: name; placeholder: "Name"; focus: true; onChange: name = value }
+    Input {
+      text: url
+      placeholder: "https://example.com"
+      onChange: url = value
+      onSubmit: {
+        if !busy {
+          if trim(name) == "" {
+            seq = seq + 1
+            out = "${seq} error Give it a name"
+          } else if trim(url) == "" {
+            seq = seq + 1
+            out = "${seq} error Give it an address"
+          } else {
+            busy = true
+            out = run("/usr/bin/python3 /root/.local/bin/webapp-builder add ${sh(trim(name))} ${sh(trim(url))}")
+          }
+        }
+      }
+    }
+    Button {
+      text: busy ? "adding…" : "create"
+      onTap: {
+        if !busy {
+          if trim(name) == "" {
+            seq = seq + 1
+            out = "${seq} error Give it a name"
+          } else if trim(url) == "" {
+            seq = seq + 1
+            out = "${seq} error Give it an address"
+          } else {
+            busy = true
+            out = run("/usr/bin/python3 /root/.local/bin/webapp-builder add ${sh(trim(name))} ${sh(trim(url))}")
+          }
+        }
+      }
+    }
+    Text {
+      text: status == null ? "" : status[0]
+      style: small
+      color: contains(out, " error ") ? red : green
+      visible: status != null
+    }
+    Text { text: "in the drawer"; style: label; color: muted }
+    Column {
+      scroll: true
+      weight: 1
+      gap: 4
+      if len(apps) == 0 {
+        Text { text: "None yet."; style: muted }
+      }
+      for a in apps {
+        Row {
+          gap: 10
+          align: center
+          padding: [0, 6]
+          Image { src: a.icon; size: 40; radius: 10 }
+          Column {
+            weight: 1
+            Text { text: a.name; maxLines: 1 }
+            Text { text: a.url; style: small; color: muted; maxLines: 1 }
+          }
+          Text {
+            text: "open"
+            color: accent
+            onTap: {
+              seq = seq + 1
+              goto = run("printf '%s %s' $(/usr/bin/python3 /root/.local/bin/webapp-builder page ${sh(a.id)}) ${seq}")
+            }
+          }
+          Text {
+            text: "remove"
+            color: red
+            onTap: out = run("/usr/bin/python3 /root/.local/bin/webapp-builder remove ${sh(a.id)}")
+          }
+        }
+      }
+    }
+    Spacer { height: screenInset }
+  }
+}
